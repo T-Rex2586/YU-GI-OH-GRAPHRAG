@@ -20,7 +20,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('judge');
   const [health, setHealth] = useState(null);
   const [modalCard, setModalCard] = useState(null);
-  const [graphTarget, setGraphTarget] = useState('Ash Blossom & Joyous Spring');
+  const [graphTarget, setGraphTarget] = useState({
+    query: 'Ash Blossom & Joyous Spring',
+    kind: 'card',
+    seq: 0,
+  });
 
   useEffect(() => {
     fetch('/api/health')
@@ -29,8 +33,8 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const handleInspectInGraph = (entityName) => {
-    setGraphTarget(entityName);
+  const handleInspectInGraph = (entityName, kind = 'card') => {
+    setGraphTarget({ query: entityName, kind, seq: Date.now() });
     setActiveTab('graph');
   };
 
@@ -104,7 +108,11 @@ export default function App() {
           >
             {activeTab === 'judge' && <ChatJudgeView onSelectCard={setModalCard} />}
             {activeTab === 'graph' && (
-              <GraphExplorerView initialQuery={graphTarget} onSelectCard={setModalCard} />
+              <GraphExplorerView
+                target={graphTarget}
+                initialQuery={graphTarget.query}
+                onSelectCard={setModalCard}
+              />
             )}
             {activeTab === 'catalog' && (
               <CardCatalogView

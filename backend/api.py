@@ -21,7 +21,13 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from src.config import get_settings
-from src.graph.local_subgraph import build_local_subgraph
+from src.graph.local_subgraph import (
+    build_local_subgraph,
+    compact_search_text,
+    normalize_search_text,
+    resolve_graph_entity,
+    suggest_graph_entities,
+)
 from src.graph.neo4j_client import Neo4jGraphClient
 from src.rag.generator import GraphRAGGenerator
 from src.rag.retriever import HybridGraphRetriever
@@ -270,23 +276,69 @@ def api_chat_stream(req: ChatRequest) -> StreamingResponse:
     )
 
 
+@app.get("/api/graph/suggest")
+def api_graph_suggest(
+    q: str = Query(""),
+    limit: int = Query(10, ge=1, le=25),
+) -> dict[str, Any]:
+    store = get_local_store()
+    q_val = q if isinstance(q, str) else ""
+    lim_val = limit if isinstance(limit, int) else 10
+    items = suggest_graph_entities(query=q_val, local_data=store, limit=lim_val)
+    return {"query": q_val, "items": items}
+
+
 @app.get("/api/graph")
 def api_graph(
     q: str = Query("Ash Blossom & Joyous Spring"),
+    kind: str = Query("auto"),
     hop: int = Query(1, ge=1, le=2),
     limit: int = Query(50, ge=10, le=120),
 ) -> dict[str, Any]:
     store = get_local_store()
+    q_val = q if isinstance(q, str) else "Ash Blossom & Joyous Spring"
+    kind_val = kind if isinstance(kind, str) else "auto"
+    hop_val = hop if isinstance(hop, int) else 1
+    lim_val = limit if isinstance(limit, int) else 50
+    resolved = resolve_graph_entity(q_val, store, kind=kind_val)
+    target_name = resolved["name"] if resolved else q_val.strip()
+    target_kind = resolved["kind"] if resolved else kind_val
+
     neo_ok, _ = _NEO4J.check_connection()
-    if neo_ok:
-        sg = _NEO4J.get_subgraph_for_echarts(entity_query=q, hop_depth=hop, max_edges=limit)
-        source = "Neo4j Live Knowledge Graph"
-    else:
-        sg = build_local_subgraph(entity_query=q, local_data=store, max_edges=limit)
+    sg: dict[str, Any] = {"nodes": [], "links": [], "categories": []}
+    source = "Local Processed Graph"
+
+    if neo_ok and target_name:
+        try:
+            sg = _NEO4J.get_subgraph_for_echarts(
+                entity_query=target_name,
+                hop_depth=hop_val,
+                max_edges=lim_val,
+                target_kind=target_kind,
+            )
+            if sg.get("nodes"):
+                source = "Neo4j Live Knowledge Graph"
+        except Exception as exc:
+            logger.warning(f"Neo4j subgraph error ({target_name}): {exc}")
+
+    if not sg.get("nodes") and target_name:
+        sg = build_local_subgraph(
+            entity_query=target_name,
+            local_data=store,
+            max_edges=lim_val,
+            hop_depth=hop_val,
+            kind=target_kind,
+        )
         source = "Local Processed Graph"
 
-    # Perkaya node bertipe Card dengan data kartu dari RAM store bila cocok
+    # Perkaya node dengan metadata pencarian & detail kartu dari RAM store
     cat_list = sg.get("categories", [])
+    cat_to_kind = {
+        "Card": "card",
+        "Archetype": "archetype",
+        "GameConcept": "concept",
+        "PSCTRule": "psct",
+    }
     for n in sg.get("nodes", []):
         cat_idx = n.get("category", 0)
         cat_name = cat_list[cat_idx]["name"] if 0 <= cat_idx < len(cat_list) else "Node"
@@ -294,12 +346,23 @@ def api_graph(
         raw_val = str(n.get("value", ""))
         clean_title = raw_val.split("] ", 1)[1] if "] " in raw_val else str(n.get("name", ""))
         n["fullName"] = clean_title
-        card_match = store["cards_by_name_lower"].get(clean_title.lower())
+        n["searchKind"] = cat_to_kind.get(cat_name, "auto")
+
+        card_match = (
+            store["cards_by_name_lower"].get(clean_title.lower())
+            if cat_name == "Card"
+            else None
+        )
         if card_match:
             n["card"] = {
                 "id": card_match["id"],
                 "name": card_match["name"],
                 "type": card_match.get("type", ""),
+                "frameType": card_match.get("frameType", ""),
+                "race": card_match.get("race", ""),
+                "attribute": card_match.get("attribute", ""),
+                "level": card_match.get("level"),
+                "linkval": card_match.get("linkval"),
                 "archetype": card_match.get("archetype", ""),
                 "atk": card_match.get("atk"),
                 "def": card_match.get("def"),
@@ -310,13 +373,22 @@ def api_graph(
                 "psct": card_match.get("psct", {}),
             }
 
+    fallback_suggestions = (
+        suggest_graph_entities(query="", local_data=store, limit=6)
+        if not sg.get("nodes")
+        else []
+    )
+
     return {
         "source": source,
-        "query": q,
-        "hop": hop,
+        "query": q_val,
+        "resolved_name": resolved["name"] if resolved else None,
+        "resolved_kind": resolved["kind"] if resolved else None,
+        "hop": hop_val,
         "nodes": sg.get("nodes", []),
         "links": sg.get("links", []),
         "categories": cat_list,
+        "suggestions": fallback_suggestions,
     }
 
 
@@ -330,6 +402,9 @@ def api_cards(
 ) -> dict[str, Any]:
     store = get_local_store()
     q_low = q.strip().lower()
+    q_norm = normalize_search_text(q)
+    q_compact = compact_search_text(q)
+    q_tokens = q_norm.split() if q_norm else []
 
     def _match(c: dict[str, Any]) -> bool:
         if ban_tcg != "all" and c.get("ban_tcg") != ban_tcg:
@@ -351,12 +426,20 @@ def api_cards(
             ):
                 return False
         if q_low:
-            return (
+            if (
                 q_low in c["name"].lower()
                 or q_low in (c.get("archetype") or "").lower()
                 or q_low in (c.get("desc") or "").lower()
                 or q_low in (c.get("race") or "").lower()
-            )
+            ):
+                return True
+            raw_hay = f"{c['name']} {c.get('archetype', '')}"
+            if len(q_compact) >= 3 and q_compact in compact_search_text(raw_hay):
+                return True
+            if q_tokens:
+                hay = normalize_search_text(raw_hay)
+                return all(tok in hay for tok in q_tokens)
+            return False
         return True
 
     matched = [c for c in store["cards"] if _match(c)]

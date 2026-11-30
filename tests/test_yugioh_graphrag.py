@@ -116,3 +116,37 @@ def test_subgraph_and_fastapi_endpoints() -> None:
     graph_resp = client.get("/api/graph?q=Dark%20Magician")
     assert graph_resp.status_code == 200
     assert "nodes" in graph_resp.json()
+
+
+def test_graph_card_search_and_autocomplete() -> None:
+    client = TestClient(app)
+
+    # Autocomplete endpoint mengembalikan saran kartu & entitas
+    sug_resp = client.get("/api/graph/suggest?q=blue%20eyes&limit=6")
+    assert sug_resp.status_code == 200
+    sug_items = sug_resp.json()["items"]
+    assert len(sug_items) >= 1
+    assert sug_items[0]["kind"] == "card"
+    assert "Blue-Eyes" in sug_items[0]["name"]
+
+    # Pencarian kartu tanpa tanda hubung / tanda kutip / titik dua / multi-kata
+    for raw_q, expected_name in (
+        ("blue eyes", "Blue-Eyes White Dragon"),
+        ("maxx c", 'Maxx "C"'),
+        ("sp little knight", "S:P Little Knight"),
+        ("sky striker raye", "Sky Striker Ace - Raye"),
+    ):
+        resp = client.get(f"/api/graph?q={raw_q}&hop=2&limit=50")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["resolved_name"] == expected_name
+        assert len(body["nodes"]) >= 2
+        # Node pusat (indeks 0) harus kartu yang dicari
+        assert body["nodes"][0]["fullName"] == expected_name
+
+    # Pencarian mekanik permainan (GameConcept)
+    concept_resp = client.get("/api/graph?q=Synchro%20Summon&hop=1&limit=40")
+    assert concept_resp.status_code == 200
+    c_body = concept_resp.json()
+    assert c_body["resolved_kind"] == "concept"
+    assert len(c_body["nodes"]) >= 2

@@ -109,69 +109,126 @@ class Neo4jGraphClient:
         stats["EmbeddedNodes"] = int(emb_res[0]["cnt"]) if emb_res else 0
         return stats
 
+    def _find_center_node(
+        self,
+        entity_query: str,
+        target_kind: str = "auto",
+    ) -> dict[str, Any] | None:
+        """Mencari node pusat secara cepat menggunakan indeks unik terlebih dahulu sebelum CONTAINS."""
+        q = (entity_query or "").strip()
+        if not q:
+            return None
+        kind = (target_kind or "auto").lower().strip()
+
+        if kind == "card":
+            exact = self.run_query(
+                "MATCH (c:Card {name: $q}) RETURN elementId(c) AS cid, 'Card' AS clabel, c.name AS cname LIMIT 1",
+                {"q": q},
+            )
+            if exact:
+                return exact[0]
+            sub = self.run_query(
+                """
+                MATCH (c:Card)
+                WHERE toLower(c.name) CONTAINS toLower($q)
+                RETURN elementId(c) AS cid, 'Card' AS clabel, c.name AS cname
+                ORDER BY CASE WHEN toLower(c.name) = toLower($q) THEN 0 ELSE 1 END,
+                         coalesce(c.views, 0) DESC
+                LIMIT 1
+                """,
+                {"q": q},
+            )
+            return sub[0] if sub else None
+
+        if kind == "archetype":
+            exact = self.run_query(
+                "MATCH (a:Archetype {name: $q}) RETURN elementId(a) AS cid, 'Archetype' AS clabel, a.name AS cname LIMIT 1",
+                {"q": q},
+            )
+            if exact:
+                return exact[0]
+            sub = self.run_query(
+                """
+                MATCH (a:Archetype)
+                WHERE toLower(a.name) CONTAINS toLower($q)
+                RETURN elementId(a) AS cid, 'Archetype' AS clabel, a.name AS cname
+                ORDER BY CASE WHEN toLower(a.name) = toLower($q) THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                {"q": q},
+            )
+            return sub[0] if sub else None
+
+        if kind in ("concept", "gameconcept"):
+            exact = self.run_query(
+                "MATCH (g:GameConcept {name: $q}) RETURN elementId(g) AS cid, 'GameConcept' AS clabel, g.name AS cname LIMIT 1",
+                {"q": q},
+            )
+            if exact:
+                return exact[0]
+            sub = self.run_query(
+                """
+                MATCH (g:GameConcept)
+                WHERE toLower(g.name) CONTAINS toLower($q)
+                RETURN elementId(g) AS cid, 'GameConcept' AS clabel, g.name AS cname
+                ORDER BY CASE WHEN toLower(g.name) = toLower($q) THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                {"q": q},
+            )
+            return sub[0] if sub else None
+
+        if kind in ("psct", "psctrule"):
+            sub = self.run_query(
+                """
+                MATCH (p:PSCTRule)
+                WHERE p.id = $q OR p.name = $q
+                   OR toLower(p.name) CONTAINS toLower($q)
+                RETURN elementId(p) AS cid, 'PSCTRule' AS clabel, p.name AS cname
+                ORDER BY CASE WHEN toLower(p.name) = toLower($q) OR toLower(p.id) = toLower($q) THEN 0 ELSE 1 END
+                LIMIT 1
+                """,
+                {"q": q},
+            )
+            return sub[0] if sub else None
+
+        # Mode otomatis: cek indeks unik Card -> Archetype -> GameConcept lebih dulu
+        for cypher_exact in (
+            "MATCH (n:Card {name: $q}) RETURN elementId(n) AS cid, 'Card' AS clabel, n.name AS cname LIMIT 1",
+            "MATCH (n:Archetype {name: $q}) RETURN elementId(n) AS cid, 'Archetype' AS clabel, n.name AS cname LIMIT 1",
+            "MATCH (n:GameConcept {name: $q}) RETURN elementId(n) AS cid, 'GameConcept' AS clabel, n.name AS cname LIMIT 1",
+        ):
+            res = self.run_query(cypher_exact, {"q": q})
+            if res:
+                return res[0]
+
+        fallback = self.run_query(
+            """
+            MATCH (center)
+            WHERE (center:Card AND toLower(center.name) CONTAINS toLower($q))
+               OR (center:Archetype AND toLower(center.name) CONTAINS toLower($q))
+               OR (center:GameConcept AND toLower(center.name) CONTAINS toLower($q))
+               OR (center:PSCTRule AND toLower(center.name) CONTAINS toLower($q))
+            RETURN elementId(center) AS cid,
+                   labels(center)[0] AS clabel,
+                   coalesce(center.name, center.id) AS cname
+            ORDER BY CASE WHEN toLower(coalesce(center.name, '')) = toLower($q) THEN 0 ELSE 1 END,
+                     CASE WHEN center:Card THEN 0 ELSE 1 END,
+                     coalesce(center.views, 0) DESC
+            LIMIT 1
+            """,
+            {"q": q},
+        )
+        return fallback[0] if fallback else None
+
     def get_subgraph_for_echarts(
         self,
         entity_query: str = "Ash Blossom & Joyous Spring",
         hop_depth: int = 1,
         max_edges: int = 60,
+        target_kind: str = "auto",
     ) -> dict[str, Any]:
-        """Mengambil subgraph di sekitar kartu/archetype/konsep dalam format siap pakai ECharts."""
-        cypher_1hop = """
-        MATCH (center)
-        WHERE (center:Card AND toLower(center.name) CONTAINS toLower($q))
-           OR (center:Archetype AND toLower(center.name) CONTAINS toLower($q))
-           OR (center:GameConcept AND toLower(center.name) CONTAINS toLower($q))
-           OR (center:PSCTRule AND toLower(center.name) CONTAINS toLower($q))
-        WITH center
-        ORDER BY CASE WHEN toLower(coalesce(center.name, '')) = toLower($q) THEN 0 ELSE 1 END,
-                 coalesce(center.views, 0) DESC
-        LIMIT 1
-        MATCH (center)-[r]-(neighbor)
-        RETURN
-            elementId(center) AS src_id,
-            labels(center)[0] AS src_label,
-            coalesce(center.name, center.title, center.status, center.id) AS src_name,
-            coalesce(center.type, center.category, center.description, '') AS src_detail,
-            type(r) AS rel_type,
-            coalesce(r.status, r.format, '') AS rel_prop,
-            startNode(r) = center AS is_outgoing,
-            elementId(neighbor) AS dst_id,
-            labels(neighbor)[0] AS dst_label,
-            coalesce(neighbor.name, neighbor.title, neighbor.question, neighbor.section_title, neighbor.status, neighbor.id) AS dst_name,
-            coalesce(neighbor.type, neighbor.category, neighbor.answer, neighbor.text, '') AS dst_detail
-        LIMIT $max_edges
-        """
-
-        cypher_2hop = """
-        MATCH (center)
-        WHERE (center:Card AND toLower(center.name) CONTAINS toLower($q))
-           OR (center:Archetype AND toLower(center.name) CONTAINS toLower($q))
-           OR (center:GameConcept AND toLower(center.name) CONTAINS toLower($q))
-        WITH center
-        ORDER BY CASE WHEN toLower(coalesce(center.name, '')) = toLower($q) THEN 0 ELSE 1 END,
-                 coalesce(center.views, 0) DESC
-        LIMIT 1
-        MATCH p = (center)-[*1..2]-(neighbor)
-        UNWIND relationships(p) AS r
-        WITH DISTINCT r, startNode(r) AS s, endNode(r) AS e
-        RETURN
-            elementId(s) AS src_id,
-            labels(s)[0] AS src_label,
-            coalesce(s.name, s.title, s.question, s.section_title, s.status, s.id) AS src_name,
-            coalesce(s.type, s.category, '') AS src_detail,
-            type(r) AS rel_type,
-            coalesce(r.status, r.format, '') AS rel_prop,
-            true AS is_outgoing,
-            elementId(e) AS dst_id,
-            labels(e)[0] AS dst_label,
-            coalesce(e.name, e.title, e.question, e.section_title, e.status, e.id) AS dst_name,
-            coalesce(e.type, e.category, '') AS dst_detail
-        LIMIT $max_edges
-        """
-
-        query = cypher_2hop if hop_depth >= 2 else cypher_1hop
-        rows = self.run_query(query, {"q": entity_query, "max_edges": int(max_edges)})
-
+        """Mengambil subgraph di sekitar kartu/archetype/konsep dengan node pusat dijamin di urutan pertama."""
         category_order = [
             "Card",
             "Archetype",
@@ -188,11 +245,98 @@ class Neo4jGraphClient:
         ]
         cat_index = {name: idx for idx, name in enumerate(category_order)}
 
-        nodes_map: dict[str, dict[str, Any]] = {}
+        center = self._find_center_node(entity_query, target_kind=target_kind)
+        if not center:
+            return {
+                "nodes": [],
+                "links": [],
+                "categories": [{"name": c} for c in category_order],
+            }
+
+        cid = str(center["cid"])
+        clabel = str(center["clabel"] or "Card")
+        cname = str(center["cname"] or entity_query)
+        if clabel not in cat_index:
+            cat_index[clabel] = len(category_order)
+            category_order.append(clabel)
+
+        nodes_map: dict[str, dict[str, Any]] = {
+            cid: {
+                "id": cid,
+                "name": cname if len(cname) <= 42 else cname[:39] + "...",
+                "value": f"[{clabel}] {cname}",
+                "category": cat_index[clabel],
+                "symbolSize": 36,
+            }
+        }
         links: list[dict[str, Any]] = []
         seen_edges: set[tuple[str, str, str]] = set()
 
+        hop1_limit = int(max_edges) if hop_depth <= 1 else max(18, int(max_edges * 0.6))
+        cypher_1hop = """
+        MATCH (center)-[r]-(neighbor)
+        WHERE elementId(center) = $cid
+        WITH center, r, neighbor
+        ORDER BY coalesce(neighbor.views, 0) DESC
+        LIMIT $limit_edges
+        RETURN
+            elementId(center) AS src_id,
+            labels(center)[0] AS src_label,
+            coalesce(center.name, center.title, center.status, center.id) AS src_name,
+            type(r) AS rel_type,
+            coalesce(r.status, r.format, '') AS rel_prop,
+            startNode(r) = center AS is_outgoing,
+            elementId(neighbor) AS dst_id,
+            labels(neighbor)[0] AS dst_label,
+            coalesce(neighbor.name, neighbor.title, neighbor.question, neighbor.section_title, neighbor.status, neighbor.id) AS dst_name
+        """
+        rows = list(
+            self.run_query(cypher_1hop, {"cid": cid, "limit_edges": hop1_limit})
+        )
+
+        if hop_depth >= 2 and len(rows) < int(max_edges):
+            rem_edges = max(10, int(max_edges) - len(rows))
+            # Ekspansi hop ke-2 hanya melalui jembatan semantik (hindari super-hub generik seperti Effect Monster / DARK)
+            cypher_2hop = """
+            MATCH (center)-[r1]-(mid)-[r2]-(n2)
+            WHERE elementId(center) = $cid
+              AND n2 <> center
+              AND (mid:Archetype OR mid:Card OR mid:Ruling OR mid:GameConcept OR mid:PSCTRule)
+              AND NOT (n2:CardType OR n2:Attribute OR n2:MonsterRace OR n2:BanStatus)
+            WITH r1, mid, r2, n2
+            ORDER BY coalesce(n2.views, 0) DESC
+            LIMIT $rem_edges
+            UNWIND [
+                {
+                    s: startNode(r1),
+                    r: r1,
+                    e: endNode(r1)
+                },
+                {
+                    s: startNode(r2),
+                    r: r2,
+                    e: endNode(r2)
+                }
+            ] AS step
+            WITH DISTINCT step.r AS r, step.s AS s, step.e AS e
+            RETURN
+                elementId(s) AS src_id,
+                labels(s)[0] AS src_label,
+                coalesce(s.name, s.title, s.question, s.section_title, s.status, s.id) AS src_name,
+                type(r) AS rel_type,
+                coalesce(r.status, r.format, '') AS rel_prop,
+                true AS is_outgoing,
+                elementId(e) AS dst_id,
+                labels(e)[0] AS dst_label,
+                coalesce(e.name, e.title, e.question, e.section_title, e.status, e.id) AS dst_name
+            """
+            rows.extend(
+                self.run_query(cypher_2hop, {"cid": cid, "rem_edges": rem_edges})
+            )
+
         for row in rows:
+            if len(links) >= int(max_edges):
+                break
             for prefix in ("src", "dst"):
                 nid = str(row[f"{prefix}_id"])
                 nlabel = str(row[f"{prefix}_label"] or "Node")
@@ -202,7 +346,7 @@ class Neo4jGraphClient:
                     cat_index[nlabel] = len(category_order)
                     category_order.append(nlabel)
                 if nid not in nodes_map:
-                    size = 34 if (prefix == "src" and len(nodes_map) == 0) else (24 if nlabel == "Card" else 19)
+                    size = 24 if nlabel == "Card" else 19
                     nodes_map[nid] = {
                         "id": nid,
                         "name": short_name,
